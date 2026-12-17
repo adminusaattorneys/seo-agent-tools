@@ -2958,6 +2958,34 @@ export function classifyKeywordIntent(keyword: string): KeywordIntent {
   return found[0].intent;
 }
 
+/**
+ * The keyword as a URL slug: each run of anything that isn't a Unicode letter
+ * or digit becomes one hyphen. An ASCII-only `[^a-z0-9]` class dropped the "é"
+ * of "café menu" and turned a keyword in a non-Latin script into "" (#250).
+ */
+export function keywordSlug(keyword: string): string {
+  return keyword.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
+}
+
+/**
+ * Whether a URL carries the keyword's slug. The URL is percent-decoded first,
+ * since a browser sends "/café-menu" or an Urdu path as "%C3%A9" or "%D8..."
+ * escapes, and the slug is also tried without accents ("cafe-menu"), the form
+ * most slug generators write.
+ */
+export function urlHasKeywordSlug(url: string, slug: string): boolean {
+  if (!slug) return false;
+  let decoded = url;
+  try {
+    decoded = decodeURIComponent(url);
+  } catch {
+    // A malformed escape: compare against the URL as it is.
+  }
+  decoded = decoded.normalize("NFC").toLowerCase();
+  const folded = slug.normalize("NFD").replace(/\p{M}+/gu, "").normalize("NFC");
+  return decoded.includes(slug) || decoded.includes(folded);
+}
+
 async function analyzeKeywordTraffic(keywordRaw: string, page: FetchResult | null, url: string): Promise<SeoToolResult> {
   const keyword = keywordRaw.trim();
   const kw = keyword.toLowerCase();
@@ -2965,7 +2993,7 @@ async function analyzeKeywordTraffic(keywordRaw: string, page: FetchResult | nul
   const words = keyword.split(/\s+/).filter(Boolean);
   const intent = classifyKeywordIntent(keyword);
   const signals = keywordIntentSignals(keyword);
-  const slug = kw.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const slug = keywordSlug(keyword);
   const checks: WCheck[] = [];
   checks.push(
     mk(
@@ -3013,8 +3041,18 @@ async function analyzeKeywordTraffic(keywordRaw: string, page: FetchResult | nul
     checks.push(mk("Keyword in title", hasKeyword(title, keyword) ? "pass" : "fail", hasKeyword(title, keyword) ? `The title contains “${keyword}”.` : `The title does not contain “${keyword}” — a page cannot rank for a phrase its title never names.`, 2));
     checks.push(mk("Keyword in H1", h1s.some((h) => hasKeyword(h, keyword)) ? "pass" : "fail", h1s.some((h) => hasKeyword(h, keyword)) ? "The H1 contains the keyword." : `No H1 contains “${keyword}” (H1s found: ${h1s.length}).`, 2));
     checks.push(mk("Keyword in meta description", hasKeyword(meta, keyword) ? "pass" : "warn", hasKeyword(meta, keyword) ? "The meta description names the keyword — the snippet reads as relevant to the query." : "The meta description never names the keyword — the snippet will read as off-topic for this query."));
-    const slugInUrl = slug !== "" && page.finalUrl.toLowerCase().includes(slug);
-    checks.push(mk("Keyword in URL", slugInUrl ? "pass" : "warn", slugInUrl ? `The page URL contains the keyword slug “${slug}”.` : `The page URL does not contain “${slug}” — a keyword-bearing slug is a small, durable ranking signal.`));
+    const slugInUrl = urlHasKeywordSlug(page.finalUrl, slug);
+    checks.push(
+      mk(
+        "Keyword in URL",
+        slugInUrl ? "pass" : "warn",
+        slug === ""
+          ? "The keyword has no letters or digits, so there is no slug to look for in the URL."
+          : slugInUrl
+            ? `The page URL contains the keyword slug “${slug}”.`
+            : `The page URL does not contain “${slug}” — a keyword-bearing slug is a small, durable ranking signal.`,
+      ),
+    );
     checks.push(mk("Keyword in H2s", h2s.some((h) => hasKeyword(h, keyword)) ? "pass" : "warn", h2s.some((h) => hasKeyword(h, keyword)) ? "At least one H2 contains the keyword." : "No H2 mentions the keyword — weave it into 2–3 section headings naturally."));
     checks.push(mk("Keyword in first 100 words", hasKeyword(first100, keyword) ? "pass" : "warn", hasKeyword(first100, keyword) ? "The keyword appears in the first 100 words — readers and crawlers meet it immediately." : "The keyword never appears in the first 100 words — open with the topic instead of burying it."));
     checks.push(

@@ -1374,6 +1374,25 @@ describe("competitor analyzer", () => {
   });
 });
 
+describe("keyword-traffic: URL slug for non-ASCII keywords (#250)", () => {
+  const html = "<html><head><title>x</title></head><body><p>x</p></body></html>";
+
+  it("finds an Urdu keyword in its percent-encoded URL", async () => {
+    const keyword = "سیو آڈٹ";
+    const url = `${ORIGIN}/${encodeURIComponent("سیو-آڈٹ")}`;
+    const result = await runAnalyzer("keyword-traffic", makeFetchResult(html, { finalUrl: url }), { keyword, url });
+    assert.equal(checkStatus(result, "Keyword in URL"), "pass");
+    assert.doesNotMatch(result.checks.find((c) => c.label === "Keyword in URL")?.detail ?? "", /“”/);
+  });
+
+  it("keeps the é of café when the URL lacks the slug", async () => {
+    const url = `${ORIGIN}/menu`;
+    const result = await runAnalyzer("keyword-traffic", makeFetchResult(html, { finalUrl: url }), { keyword: "café menu", url });
+    assert.equal(checkStatus(result, "Keyword in URL"), "warn");
+    assert.match(result.checks.find((c) => c.label === "Keyword in URL")?.detail ?? "", /“café-menu”/);
+  });
+});
+
 describe("brief analyzer", () => {
   it("builds a template brief with no URL (score 50)", async () => {
     const result = await runSeoCheck("brief", { keyword: "plumber seo" });

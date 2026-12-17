@@ -1223,9 +1223,12 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
     } else if (type === "BreadcrumbList") {
       depthChecked.add(type);
       const items = Array.isArray(node["itemListElement"]) ? node["itemListElement"] : [];
-      const incomplete = items.filter((it) => {
+      const incomplete = items.filter((it, idx) => {
         const rec = it && typeof it === "object" ? (it as Record<string, unknown>) : null;
-        return !rec || !rec["name"] || !rec["item"];
+        // Google allows the final breadcrumb (the current page) to omit
+        // its item URL; name is still required on every entry, and item
+        // on every non-final entry.
+        return !rec || !rec["name"] || (idx < items.length - 1 && !rec["item"]);
       }).length;
       checks.push(
         mk(
@@ -1234,8 +1237,8 @@ async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolRes
           items.length === 0
             ? "BreadcrumbList declares no itemListElement entries."
             : incomplete === 0
-              ? `All ${items.length} breadcrumb item(s) carry both name and item URL.`
-              : `${incomplete} of ${items.length} breadcrumb item(s) lack a name or item URL — Google may drop the whole trail.`,
+              ? `All ${items.length} breadcrumb item(s) carry a name, and every non-final item carries an item URL.`
+              : `${incomplete} of ${items.length} breadcrumb item(s) lack a name (or, for non-final items, an item URL) — Google may drop the whole trail.`,
         ),
       );
     }

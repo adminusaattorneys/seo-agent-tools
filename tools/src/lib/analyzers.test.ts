@@ -719,10 +719,10 @@ describe("images analyzer", () => {
     const restore = installFetchStub(
       goodPageRoutes({
         [`${ORIGIN}/`]: { status: 200, body: IMAGES_HTML },
-        [`${ORIGIN}/a.webp`]: { status: 200, body: "x" },
-        [`${ORIGIN}/b.webp`]: { status: 200, body: "x" },
-        [`${ORIGIN}/c.png`]: { status: 200, body: "x" },
-        [`${ORIGIN}/d.jpg`]: { status: 200, body: "x" },
+        [`${ORIGIN}/a.webp`]: { status: 200, body: "x", headers: { "content-type": "image/webp" } },
+        [`${ORIGIN}/b.webp`]: { status: 200, body: "x", headers: { "content-type": "image/webp" } },
+        [`${ORIGIN}/c.png`]: { status: 200, body: "x", headers: { "content-type": "image/png" } },
+        [`${ORIGIN}/d.jpg`]: { status: 200, body: "x", headers: { "content-type": "image/jpeg" } },
       }),
     );
     t.after(restore);
@@ -779,7 +779,7 @@ describe("images analyzer", () => {
       const restore = installFetchStub(
         goodPageRoutes({
           [`${ORIGIN}/`]: { status: 200, body: page("/hero.webp") },
-          [`${ORIGIN}/hero.webp`]: route,
+          [`${ORIGIN}/hero.webp`]: { ...route, headers: { "content-type": "image/webp", ...route.headers } },
         }),
       );
       try {
@@ -821,6 +821,52 @@ describe("images analyzer", () => {
     it("still reports a broken image", async () => {
       const result = await weigh({ status: 404, body: new Uint8Array(614_400) });
       assert.equal(checkStatus(result, "Image files reachable"), "fail");
+    });
+  });
+
+  describe("image responses that are not images (#241)", () => {
+    const page =
+      `<!doctype html><html><head><title>Soft 404</title></head><body><h1>Soft 404</h1>` +
+      `<img src="/hero.webp" alt="Hero" width="1200" height="630"></body></html>`;
+    const run = async (route: StubRoute) => {
+      const restore = installFetchStub(
+        goodPageRoutes({
+          [`${ORIGIN}/`]: { status: 200, body: page },
+          [`${ORIGIN}/hero.webp`]: route,
+        }),
+      );
+      try {
+        return await runSeoCheck("images", { url: `${ORIGIN}/` });
+      } finally {
+        restore();
+      }
+    };
+
+    it("flags a 200 text/html soft-404 as broken, not reachable and lightweight", async () => {
+      const result = await run({ status: 200, body: "<html><body>Not found</body></html>", headers: { "content-type": "text/html; charset=utf-8" } });
+      const reachable = result.checks.find((c) => c.label === "Image files reachable");
+      assert.equal(reachable?.status, "fail");
+      assert.match(reachable?.detail ?? "", /Content-Type: text\/html, not an image/);
+      assert.equal(checkStatus(result, "Image file weight"), "warn");
+    });
+
+    it("flags a 200 response with no Content-Type as not an image", async () => {
+      // A byte body, so the stub Response carries no default Content-Type.
+      const result = await run({ status: 200, body: new Uint8Array([120]) });
+      const reachable = result.checks.find((c) => c.label === "Image files reachable");
+      assert.equal(reachable?.status, "fail");
+      assert.match(reachable?.detail ?? "", /Content-Type: none, not an image/);
+    });
+
+    it("still accepts an image served as application/octet-stream", async () => {
+      const result = await run({ status: 200, body: "x", headers: { "content-type": "application/octet-stream" } });
+      assert.equal(checkStatus(result, "Image files reachable"), "pass");
+      assert.equal(checkStatus(result, "Image file weight"), "pass");
+    });
+
+    it("accepts an image Content-Type with parameters and mixed case", async () => {
+      const result = await run({ status: 200, body: "x", headers: { "content-type": "Image/SVG+XML; charset=utf-8" } });
+      assert.equal(checkStatus(result, "Image files reachable"), "pass");
     });
   });
 

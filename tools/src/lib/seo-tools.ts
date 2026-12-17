@@ -3210,6 +3210,7 @@ const NON_ENGLISH_STOPWORDS: Record<string, string[]> = {
   de: ["der", "die", "das", "und", "ist", "für", "mit", "den", "von", "zu", "im", "ein", "eine", "nicht"],
   nl: ["de", "het", "een", "en", "van", "ik", "te", "dat", "die", "in", "is", "op", "met", "voor"],
   it: ["il", "lo", "la", "i", "gli", "le", "di", "che", "e", "in", "un", "una", "per", "con", "del"],
+  ca: ["el", "la", "els", "les", "de", "que", "i", "en", "un", "una", "és", "per", "amb", "del"],
 };
 
 export function detectNonEnglishText(text: string, lang?: string | null): boolean {
@@ -3316,23 +3317,55 @@ export function countSyllablesEs(word: string): number {
 export type DetectedLanguage = "en" | "es" | "other";
 
 /**
- * Best-effort language detection for readability calibration. "other" is
- * text dominated by a non-Latin script (Arabic, CJK, Cyrillic, ...), where
- * syllable counting is meaningless. "es" is Spanish, signalled by ñ, ¿, ¡
- * or a high ratio of accented words. Anything else is treated as English.
- * Accent-free Spanish is indistinguishable from English by this heuristic
- * and falls back to "en".
+ * Best-effort language detection for readability calibration. "es" is
+ * Spanish only: signalled by ñ, ¿, ¡, or by Spanish stopwords outscoring
+ * every other language's. "other" is any other non-English text — a
+ * non-Latin script (Arabic, CJK, Cyrillic, ...), or Latin-script prose
+ * whose stopwords or accented letters point at French, Portuguese,
+ * German, Catalan and the like. Accents alone never make text Spanish:
+ * é/è prose is usually French, and applying Spanish syllable rules to it
+ * mislabels the page. Anything else is treated as English, including
+ * English prose with a few accented loanwords (café, résumé).
  */
 export function detectTextLanguage(text: string): DetectedLanguage {
   const letters = text.match(/\p{L}/gu) ?? [];
   if (letters.length === 0) return "en";
   const nonLatin = letters.filter((ch) => !/\p{Script=Latin}/u.test(ch)).length;
   if (nonLatin / letters.length > 0.2) return "other";
-  const words = text.split(/\s+/).filter(Boolean);
-  if (words.length === 0) return "en";
   if (/[ñÑ¿¡]/.test(text)) return "es";
-  const accented = words.filter((w) => /[àáâãäåèéêëìíîïòóôõöùúûüýÿ]/i.test(w)).length;
-  if (accented / words.length >= 0.05) return "es";
+  const words = text.toLowerCase().normalize("NFC").match(/\p{L}+/gu) ?? [];
+  if (words.length === 0) return "en";
+  const englishHits = words.filter((w) => ENGLISH_STOPWORDS.has(w)).length;
+  const scores = Object.entries(NON_ENGLISH_STOPWORDS)
+    .map(([lang, stopwords]) => ({ lang, hits: words.filter((w) => stopwords.includes(w)).length }))
+    .sort((a, b) => b.hits - a.hits);
+  const [best, second] = scores;
+  // Letters Spanish does not use (à, ç, ã, ß, ä, ö, è, ...): their
+  // presence rules Spanish out however the stopwords scored.
+  const nonSpanishLetters = /[àâãäåæçèêëìîïòôõöøùûýÿßœ]/i.test(text);
+  if (best.hits >= 2 && best.hits > englishHits && best.hits > second.hits) {
+    return best.lang === "es" && !nonSpanishLetters ? "es" : "other";
+  }
+  const accented = words.filter((w) => /[àáâãäåèéêëìíîïòóôõöùúûüýÿ]/.test(w)).length;
+  // Catalan shares el/la/de with Spanish, so short Spanish prose can tie
+  // with it on stopwords alone ("El rápido zorro ... el perro"). Accents
+  // from the Spanish set only (á é í ó ú, no à/è/ç/ã/ß) break that tie.
+  const esHits = scores.find((score) => score.lang === "es")?.hits ?? 0;
+  if (
+    esHits >= 2 &&
+    esHits === best.hits &&
+    esHits > englishHits &&
+    !nonSpanishLetters &&
+    accented / words.length >= 0.05
+  ) {
+    return "es";
+  }
+  if (accented / words.length >= 0.05) {
+    // Accented prose the stopwords could not place: non-English, but not
+    // demonstrably Spanish — unless English stopwords clearly dominate,
+    // which is English text carrying accented loanwords.
+    return englishHits >= 2 && englishHits > best.hits ? "en" : "other";
+  }
   return "en";
 }
 
@@ -3344,7 +3377,7 @@ export interface ReadabilityStats {
   grade: number;
   avgSentenceWords: number;
   nonEnglish: boolean;
-  /** Detected language of the text: English, Spanish, or non-Latin script. */
+  /** Language of the text: English, Spanish, or other non-English. */
   language: DetectedLanguage;
 }
 
@@ -3355,7 +3388,15 @@ export function readabilityStats(text: string, lang?: string | null): Readabilit
     text.split(/[.!?]+/).filter((s) => s.trim().length > 0).length,
   );
   const primaryLang = lang?.trim().toLowerCase().split(/[-_]/)[0];
-  const language: DetectedLanguage = primaryLang === "es" ? "es" : detectTextLanguage(text);
+  // A declared non-English lang decides the calibration: lang="fr" text
+  // is neither Spanish (however accented) nor English, so it gets the
+  // non-English warning without Spanish syllable rules.
+  const language: DetectedLanguage =
+    primaryLang === "es"
+      ? "es"
+      : primaryLang && primaryLang !== "en"
+        ? "other"
+        : detectTextLanguage(text);
   const counter = language === "es" ? countSyllablesEs : countSyllables;
   const syllables = words.reduce((s, w) => s + counter(w), 0);
   const n = words.length;
@@ -3415,7 +3456,7 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
         stats.language === "es"
           ? "Text detected as Spanish. Syllables use Spanish vowel-group rules, but the Flesch score itself is English-calibrated — treat it as a rough guide, not a precise grade."
           : stats.language === "other"
-            ? "Text uses a non-Latin script. The Flesch score is English-calibrated and syllable counts are approximate — treat the score as indicative only."
+            ? "Text is non-English and not Spanish, so no language-specific syllable rules were applied. The Flesch score is English-calibrated — treat it as indicative only."
             : "Non-English text detected. Flesch and grade are English-calibrated, so treat them as directional only.",
         0,
       ),
@@ -3431,12 +3472,7 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
   if (stats.nonEnglish || stats.language !== "en") {
     items.push({
       label: "Language",
-      value:
-        stats.language === "es"
-          ? "Spanish (detected)"
-          : stats.language === "other"
-            ? "Non-Latin script (detected)"
-            : "Non-English (detected)",
+      value: stats.language === "es" ? "Spanish (detected)" : "Non-English (detected)",
       status: "warn",
     });
   }
@@ -3448,11 +3484,9 @@ async function analyzeReadability(url: string, page: FetchResult): Promise<SeoTo
     `Readability: Flesch ${stats.flesch}/100, grade ${stats.grade}, ${stats.avgSentenceWords} words per sentence over ${stats.words} words.` +
       (stats.language === "es"
         ? " Score is English-calibrated; Spanish text detected."
-        : stats.language === "other"
-          ? " Score is English-calibrated; non-Latin text detected."
-          : stats.nonEnglish
-            ? " English-calibrated score; non-English text detected."
-            : ""),
+        : stats.language === "other" || stats.nonEnglish
+          ? " English-calibrated score; non-English text detected."
+          : ""),
     { items },
   );
 }

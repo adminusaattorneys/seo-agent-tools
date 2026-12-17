@@ -205,7 +205,7 @@ describe("detectTextLanguage", () => {
     assert.equal(detectTextLanguage(""), "en");
   });
 
-  it("detects Spanish from ñ, inverted punctuation or accented words", () => {
+  it("detects Spanish from ñ, inverted punctuation or stopwords with Spanish accents", () => {
     assert.equal(detectTextLanguage("Este niño come pan."), "es");
     assert.equal(detectTextLanguage("¿Cómo estás?"), "es");
     assert.equal(detectTextLanguage("El rápido zorro marrón salta sobre el perro perezoso."), "es");
@@ -214,6 +214,33 @@ describe("detectTextLanguage", () => {
   it("detects non-Latin scripts as other", () => {
     assert.equal(detectTextLanguage("这是一个测试。这是另一个测试。"), "other");
     assert.equal(detectTextLanguage("هذا نص عربي للاختبار."), "other");
+  });
+
+  it("does not call accented French, Portuguese, German or Catalan Spanish (#252)", () => {
+    // Frequent é/è words used to trip the accented-word ratio into "es".
+    assert.equal(
+      detectTextLanguage("Le résumé est très détaillé et les résultats sont déjà publiés pour les lecteurs intéressés."),
+      "other",
+    );
+    assert.equal(
+      detectTextLanguage("A informação útil ajuda os leitores e o texto é claro para todos."),
+      "other",
+    );
+    assert.equal(
+      detectTextLanguage("Die Größe des Gebäudes ist für die Besucher nicht zu übersehen und der Eingang ist geöffnet."),
+      "other",
+    );
+    assert.equal(
+      detectTextLanguage("El gat està assegut a la catifa i la casa és gran i bonica."),
+      "other",
+    );
+  });
+
+  it("keeps English prose with accented loanwords English", () => {
+    assert.equal(
+      detectTextLanguage("The café is on the corner and the résumé is on the table by the door."),
+      "en",
+    );
   });
 });
 
@@ -266,6 +293,18 @@ describe("readabilityStats", () => {
   it("reports English for plain prose", () => {
     const s = readabilityStats("The cat sat on the mat. The dog ran to the park.");
     assert.equal(s.language, "en");
+  });
+
+  it("honours a declared non-Spanish lang instead of applying Spanish rules (#252)", () => {
+    const text = "Le résumé est très détaillé et les résultats sont déjà publiés.";
+    const s = readabilityStats(text, "fr");
+    assert.equal(s.language, "other");
+    assert.equal(s.nonEnglish, true);
+    // Syllables come from the generic counter, not countSyllablesEs.
+    const generic = text.split(/\s+/).reduce((sum, w) => sum + countSyllables(w), 0);
+    assert.equal(s.syllables, generic);
+    // Declared Spanish still gets the Spanish counter.
+    assert.equal(readabilityStats("La casa es grande y bonita.", "es").language, "es");
   });
 });
 

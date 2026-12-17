@@ -909,6 +909,31 @@ describe("local analyzer", () => {
     assert.equal(checkStatus(result, "Opening hours"), "fail");
   });
 
+  it("does not credit openingHours/aggregateRating outside parsed JSON-LD", async () => {
+    // The property names in an HTML comment, a plain script string, or a
+    // JSON-LD block that fails to parse declare nothing a crawler reads
+    // (#243) — both checks used to pass on the raw-HTML regex alone.
+    const cases = [
+      `<html><body><!-- "openingHours": "Mo-Fr 09:00-17:00", "aggregateRating": {"ratingValue": "4.8"} --><p>Acme</p></body></html>`,
+      `<html><head><script>var s = '"openingHours": "Mo-Fr 09:00-17:00", "aggregateRating": {}';</script></head><body><p>Acme</p></body></html>`,
+      `<html><head><script type="application/ld+json">{"@type":"LocalBusiness","openingHours":"Mo-Fr 09:00-17:00","aggregateRating":{"ratingValue":"4.8",}}</script></head><body><p>Acme</p></body></html>`,
+      // Parsed but empty values declare nothing either.
+      `<html><head><script type="application/ld+json">{"@type":"LocalBusiness","openingHours":"","aggregateRating":{}}</script></head><body><p>Acme</p></body></html>`,
+    ];
+    for (const html of cases) {
+      const result = await runAnalyzer("local", makeFetchResult(html));
+      assert.equal(checkStatus(result, "Opening hours"), "fail");
+      assert.equal(checkStatus(result, "Review / rating schema"), "warn");
+    }
+  });
+
+  it("credits openingHoursSpecification and aggregateRating nested in @graph", async () => {
+    const html = `<html><head><script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"LocalBusiness","name":"Acme","openingHoursSpecification":[{"@type":"OpeningHoursSpecification","dayOfWeek":"Monday","opens":"09:00","closes":"17:00"}],"aggregateRating":{"@type":"AggregateRating","ratingValue":"4.8"}}]}</script></head><body><p>Acme</p></body></html>`;
+    const result = await runAnalyzer("local", makeFetchResult(html));
+    assert.equal(checkStatus(result, "Opening hours"), "pass");
+    assert.equal(checkStatus(result, "Review / rating schema"), "pass");
+  });
+
   it("passes the phone check for an international number with a tel: link", async () => {
     const html = `<html><body><p>Call us on +44 20 7946 0958</p><a href="tel:+442079460958">Call us</a></body></html>`;
     const result = await runAnalyzer("local", makeFetchResult(html));

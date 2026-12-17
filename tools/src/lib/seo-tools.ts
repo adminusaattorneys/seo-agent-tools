@@ -1376,6 +1376,32 @@ function schemaTypeSet(nodes: TypedSchemaNode[]): Set<string> {
   return new Set(nodes.map(({ type }) => type));
 }
 
+/**
+ * Whether any parsed JSON-LD node declares one of `properties` with a
+ * non-empty value, searching nested nodes (`@graph`, arrays) too. Keys
+ * written as full schema.org IRIs (`https://schema.org/openingHours`)
+ * count, as they do for `@type` (#229). Reading the parsed nodes — rather
+ * than regexing the raw HTML for the property name — keeps a mention in
+ * an HTML comment, a script string, or a JSON-LD block that failed to
+ * parse from passing a check no crawler would credit (#243).
+ */
+function schemaDeclares(parsed: unknown[], properties: string[]): boolean {
+  const pending = parsed.slice();
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      pending.push(...node);
+      continue;
+    }
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (properties.includes(schemaTypeName(key)) && !isMissingSchemaValue(value)) return true;
+      pending.push(value);
+    }
+  }
+  return false;
+}
+
 async function analyzeSchema(url: string, page: FetchResult): Promise<SeoToolResult> {
   const html = page.body;
   const checks: WCheck[] = [];
@@ -2335,7 +2361,8 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
   const checks: WCheck[] = [];
   const items: SeoResultItem[] = [];
   // Schema types on the page.
-  const types = schemaTypeSet(collectSchemaNodes(readJsonLd(html).parsed));
+  const parsedSchema = readJsonLd(html).parsed;
+  const types = schemaTypeSet(collectSchemaNodes(parsedSchema));
   const localTypes = [...types].filter((t) => /LocalBusiness|Store|Restaurant|Dentist|Attorney|Plumber|Electrician|HVAC|ProfessionalService|MedicalBusiness|AutoRepair/i.test(t));
   checks.push(
     mk(
@@ -2397,7 +2424,9 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
   checks.push(
     mk("Google Maps link or embed", mapsLink ? "pass" : "warn", mapsLink ? "The page links to or embeds Google Maps — visitors can get directions in one tap." : "No Google Maps link or embedded map found. A directions link is one of the highest-converting elements on a local page."),
   );
-  const hoursInSchema = /"openingHours/i.test(html);
+  // From the parsed JSON-LD only (#243): the property name inside a
+  // comment, a script string, or invalid JSON-LD declares nothing.
+  const hoursInSchema = schemaDeclares(parsedSchema, ["openingHours", "openingHoursSpecification"]);
   const hoursInText = /(open(ing)?\s*hours|mon(day)?\s*[–-]\s*fri|9\s*(am|a\.m\.)\s*[–-]\s*5\s*(pm|p\.m\.))/i.test(text);
   checks.push(
     mk(
@@ -2410,7 +2439,7 @@ async function analyzeLocal(url: string, page: FetchResult): Promise<SeoToolResu
           : "No opening hours found in schema or text. 'Open now' searches can't match this page.",
     ),
   );
-  const hasRating = /"aggregateRating"/i.test(html);
+  const hasRating = schemaDeclares(parsedSchema, ["aggregateRating"]);
   checks.push(
     mk(
       "Review / rating schema",

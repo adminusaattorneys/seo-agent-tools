@@ -2150,19 +2150,37 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
         res: await fetchSafeOrNull(src, IMAGE_WEIGHT_FAIL_BYTES, { measureOnly: true }),
       })),
     );
-    const broken = fetched.filter((f) => !f.res || f.res.status >= 400);
+    // Status and size alone cannot tell an image from a soft-404: an image
+    // URL answering 200 with an HTML error page (login wall, hotlink
+    // protection) used to pass as a reachable, lightweight image (#241).
+    // The response must declare an image Content-Type; octet-stream is
+    // allowed cautiously, since some CDNs serve real images that way.
+    const contentTypeOf = (f: (typeof fetched)[number]) =>
+      (f.res?.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    const isImageResponse = (f: (typeof fetched)[number]) => {
+      if (!f.res || f.res.status >= 400) return false;
+      const contentType = contentTypeOf(f);
+      return contentType.startsWith("image/") || contentType === "application/octet-stream" || contentType === "binary/octet-stream";
+    };
+    const broken = fetched.filter((f) => !isImageResponse(f));
+    const brokenReason = (f: (typeof fetched)[number]) =>
+      !f.res
+        ? `${f.src} (unreachable)`
+        : f.res.status >= 400
+          ? `${f.src} (HTTP ${f.res.status})`
+          : `${f.src} (Content-Type: ${contentTypeOf(f) || "none"}, not an image)`;
     checks.push(
       mk(
         "Image files reachable",
         broken.length === 0 ? "pass" : broken.length > uniqueSrcs.length / 2 ? "fail" : "warn",
         broken.length === 0
-          ? `All ${uniqueSrcs.length} sampled image file(s) return HTTP 200.`
-          : `${broken.length} of ${uniqueSrcs.length} sampled image(s) are broken (HTTP ≥ 400 or unreachable): ${broken.slice(0, 3).map((f) => f.src).join(", ")}${broken.length > 3 ? "…" : ""}`,
+          ? `All ${uniqueSrcs.length} sampled image file(s) return HTTP 200 with an image Content-Type.`
+          : `${broken.length} of ${uniqueSrcs.length} sampled image(s) are broken (HTTP ≥ 400, unreachable, or not served as an image): ${broken.slice(0, 3).map(brokenReason).join(", ")}${broken.length > 3 ? "…" : ""}`,
         3,
       ),
     );
     const sized = fetched
-      .filter((f) => f.res && f.res.status < 400)
+      .filter(isImageResponse)
       .map((f) => {
         const declared = Number(f.res!.headers.get("content-length"));
         const bytes = f.res!.bytes ?? 0;
@@ -2174,10 +2192,12 @@ async function analyzeImages(url: string, page: FetchResult): Promise<SeoToolRes
     checks.push(
       mk(
         "Image file weight",
-        oversized.length === 0 ? "pass" : oversized.some((s) => s.size > IMAGE_WEIGHT_FAIL_BYTES) ? "fail" : "warn",
-        oversized.length === 0
-          ? `No sampled image exceeds 200 KB${sized.length ? ` (largest: ${Math.round(Math.max(...sized.map((s) => s.size)) / 1024)} KB)` : ""}.`
-          : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map(kb).join(", ")} — oversized images are the top page-weight cause on most sites.`,
+        sized.length === 0 ? "warn" : oversized.length === 0 ? "pass" : oversized.some((s) => s.size > IMAGE_WEIGHT_FAIL_BYTES) ? "fail" : "warn",
+        sized.length === 0
+          ? "No sampled response was an actual image file, so there was no image weight to measure."
+          : oversized.length === 0
+            ? `No sampled image exceeds 200 KB (largest: ${Math.round(Math.max(...sized.map((s) => s.size)) / 1024)} KB).`
+            : `${oversized.length} sampled image(s) exceed 200 KB: ${oversized.slice(0, 3).map(kb).join(", ")} — oversized images are the top page-weight cause on most sites.`,
         2,
       ),
     );

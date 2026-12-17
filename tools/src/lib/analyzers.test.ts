@@ -198,6 +198,40 @@ describe("schema analyzer", () => {
     assert.equal(checkStatus(result, "JSON-LD present"), "fail");
     assert.equal(checkStatus(result, "Schema types found"), "warn");
   });
+
+  it("allows the final breadcrumb item to omit item, but not a non-final one or any name (#232)", async () => {
+    const page = (items: string) =>
+      `<!doctype html><html><head><title>Breadcrumb test</title>` +
+      `<script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[${items}]}</script>` +
+      `</head><body><h1>Breadcrumb test</h1></body></html>`;
+    // Google allows the last item (the current page) to omit its URL.
+    const finalOmitsItem = await runAnalyzer(
+      "schema",
+      makeFetchResult(page(
+        `{"@type":"ListItem","position":1,"name":"Home","item":"https://example.com/"},` +
+        `{"@type":"ListItem","position":2,"name":"Current page"}`,
+      )),
+    );
+    assert.equal(checkStatus(finalOmitsItem, "Breadcrumb items complete"), "pass");
+    // A non-final item without a URL is still incomplete.
+    const nonFinalOmitsItem = await runAnalyzer(
+      "schema",
+      makeFetchResult(page(
+        `{"@type":"ListItem","position":1,"name":"Home"},` +
+        `{"@type":"ListItem","position":2,"name":"Current page","item":"https://example.com/current"}`,
+      )),
+    );
+    assert.equal(checkStatus(nonFinalOmitsItem, "Breadcrumb items complete"), "warn");
+    // Name is required on the final item too.
+    const finalOmitsName = await runAnalyzer(
+      "schema",
+      makeFetchResult(page(
+        `{"@type":"ListItem","position":1,"name":"Home","item":"https://example.com/"},` +
+        `{"@type":"ListItem","position":2,"item":"https://example.com/current"}`,
+      )),
+    );
+    assert.equal(checkStatus(finalOmitsName, "Breadcrumb items complete"), "warn");
+  });
 });
 
 describe("robots analyzer", () => {

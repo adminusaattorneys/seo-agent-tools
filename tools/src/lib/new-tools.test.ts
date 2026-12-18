@@ -9,6 +9,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   classifyKeywordIntent,
+  keywordSlug,
+  urlHasKeywordSlug,
   collectHeadings,
   collectSecurityHeaders,
   countSyllables,
@@ -570,6 +572,28 @@ describe("collectSecurityHeaders", () => {
     assert.equal(byName.get("strict-transport-security"), "max-age=63072000");
     assert.equal(byName.get("x-content-type-options"), "nosniff");
     assert.equal(byName.get("content-security-policy"), null);
+  });
+});
+
+describe("keywordSlug / urlHasKeywordSlug (#250)", () => {
+  it("keeps Unicode letters and digits in the slug", () => {
+    assert.equal(keywordSlug("plumber near me"), "plumber-near-me");
+    assert.equal(keywordSlug("Café Menu"), "café-menu");
+    assert.equal(keywordSlug("سیو آڈٹ"), "سیو-آڈٹ");
+    assert.equal(keywordSlug("  ???  "), "");
+  });
+
+  it("finds the slug in a percent-encoded URL", () => {
+    const urdu = keywordSlug("سیو آڈٹ");
+    assert.equal(urlHasKeywordSlug(`https://example.com/${encodeURIComponent(urdu)}/`, urdu), true);
+    assert.equal(urlHasKeywordSlug("https://example.com/caf%C3%A9-menu", "café-menu"), true);
+    assert.equal(urlHasKeywordSlug("https://example.com/about", urdu), false);
+  });
+
+  it("accepts the slug without accents, and an undecodable URL as it is", () => {
+    assert.equal(urlHasKeywordSlug("https://example.com/cafe-menu", "café-menu"), true);
+    assert.equal(urlHasKeywordSlug("https://example.com/%E0%A4/plumber-near-me", "plumber-near-me"), true);
+    assert.equal(urlHasKeywordSlug("https://example.com/", ""), false);
   });
 });
 

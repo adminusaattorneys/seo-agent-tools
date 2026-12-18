@@ -22,6 +22,8 @@ import {
   extractVisibleText,
   gradeContentSecurityPolicy,
   keywordIntentSignals,
+  countKeyword,
+  hasKeyword,
   readabilityStats,
   SECURITY_HEADER_NAMES,
 } from "./seo-tools";
@@ -64,6 +66,42 @@ describe("extractVisibleText", () => {
 
   it("decodes the common entities", () => {
     assert.equal(extractVisibleText(`<p>Fish &amp; Chips &lt;3</p>`), "Fish & Chips <3");
+  });
+
+  it("decodes entities once, in a single pass (#213)", () => {
+    // "&amp;lt;" is the literal text "&lt;", not "<": decoding &amp;
+    // first and then &lt; (the old chained replaces) double-decoded it.
+    assert.equal(
+      extractVisibleText(`<p>Fish &amp;lt; Chips &rsquo;n&#8217; more</p>`),
+      "Fish &lt; Chips \u2019n\u2019 more",
+    );
+    assert.equal(extractVisibleText(`<p>&amp;amp; &amp;#8217;</p>`), "&amp; &#8217;");
+    assert.equal(
+      extractTitle(`<title>Fish &amp;lt; Chips &rsquo;n&#8217; more</title>`),
+      "Fish &lt; Chips \u2019n\u2019 more",
+    );
+  });
+
+  it("decodes named, decimal and hex entities, leaving unknown ones raw (#213)", () => {
+    assert.equal(
+      extractVisibleText(`<p>Wait&hellip; a&mdash;b &#x2019; &#39; &quot;q&quot; &copy; &frac12;</p>`),
+      "Wait\u2026 a\u2014b \u2019 ' \"q\" \u00A9 \u00BD",
+    );
+    assert.equal(extractVisibleText(`<p>&nosuchentity; stays</p>`), "&nosuchentity; stays");
+    assert.equal(extractVisibleText(`<p>a&nbsp;&nbsp;b</p>`), "a b");
+  });
+
+  it("drops HTML comments that hold markup, a > or an apostrophe (#212)", () => {
+    assert.equal(extractVisibleText(`<!-- <p>Old intro paragraph. It was long.</p> --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<!-- if a > b, rewrite this. --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<!-- don't ship this draft. Really. --><p>Short text.</p>`), "Short text.");
+    assert.equal(extractVisibleText(`<p>One</p><!--\n <h2>multi</h2>\n line --><script>var s = "<!--";</script><p>two</p>`), "One two");
+  });
+
+  it("gives readabilityStats only the rendered text (#212)", () => {
+    const stats = readabilityStats(extractVisibleText(`<!-- <p>TODO: rewrite this whole section soon. More draft notes here.</p> --><p>Short text.</p>`));
+    assert.equal(stats.words, 2);
+    assert.equal(stats.sentences, 1);
   });
 });
 
@@ -167,7 +205,7 @@ describe("detectTextLanguage", () => {
     assert.equal(detectTextLanguage(""), "en");
   });
 
-  it("detects Spanish from ñ, inverted punctuation or accented words", () => {
+  it("detects Spanish from ñ, inverted punctuation or stopwords with Spanish accents", () => {
     assert.equal(detectTextLanguage("Este niño come pan."), "es");
     assert.equal(detectTextLanguage("¿Cómo estás?"), "es");
     assert.equal(detectTextLanguage("El rápido zorro marrón salta sobre el perro perezoso."), "es");
@@ -176,6 +214,33 @@ describe("detectTextLanguage", () => {
   it("detects non-Latin scripts as other", () => {
     assert.equal(detectTextLanguage("这是一个测试。这是另一个测试。"), "other");
     assert.equal(detectTextLanguage("هذا نص عربي للاختبار."), "other");
+  });
+
+  it("does not call accented French, Portuguese, German or Catalan Spanish (#252)", () => {
+    // Frequent é/è words used to trip the accented-word ratio into "es".
+    assert.equal(
+      detectTextLanguage("Le résumé est très détaillé et les résultats sont déjà publiés pour les lecteurs intéressés."),
+      "other",
+    );
+    assert.equal(
+      detectTextLanguage("A informação útil ajuda os leitores e o texto é claro para todos."),
+      "other",
+    );
+    assert.equal(
+      detectTextLanguage("Die Größe des Gebäudes ist für die Besucher nicht zu übersehen und der Eingang ist geöffnet."),
+      "other",
+    );
+    assert.equal(
+      detectTextLanguage("El gat està assegut a la catifa i la casa és gran i bonica."),
+      "other",
+    );
+  });
+
+  it("keeps English prose with accented loanwords English", () => {
+    assert.equal(
+      detectTextLanguage("The café is on the corner and the résumé is on the table by the door."),
+      "en",
+    );
   });
 });
 
@@ -228,6 +293,18 @@ describe("readabilityStats", () => {
   it("reports English for plain prose", () => {
     const s = readabilityStats("The cat sat on the mat. The dog ran to the park.");
     assert.equal(s.language, "en");
+  });
+
+  it("honours a declared non-Spanish lang instead of applying Spanish rules (#252)", () => {
+    const text = "Le résumé est très détaillé et les résultats sont déjà publiés.";
+    const s = readabilityStats(text, "fr");
+    assert.equal(s.language, "other");
+    assert.equal(s.nonEnglish, true);
+    // Syllables come from the generic counter, not countSyllablesEs.
+    const generic = text.split(/\s+/).reduce((sum, w) => sum + countSyllables(w), 0);
+    assert.equal(s.syllables, generic);
+    // Declared Spanish still gets the Spanish counter.
+    assert.equal(readabilityStats("La casa es grande y bonita.", "es").language, "es");
   });
 });
 
@@ -531,5 +608,39 @@ describe("keywordIntentSignals", () => {
 
   it("returns an empty list when nothing matches", () => {
     assert.deepEqual(keywordIntentSignals("plumber"), []);
+  });
+
+  it("finds signal words next to punctuation and hyphens (#249)", () => {
+    assert.deepEqual(keywordIntentSignals("best seo tools,"), [{ intent: "commercial", words: ["best"] }]);
+    assert.deepEqual(keywordIntentSignals("(best) seo tools"), [{ intent: "commercial", words: ["best"] }]);
+    assert.deepEqual(keywordIntentSignals("buy shoes?"), [{ intent: "transactional", words: ["buy"] }]);
+    assert.deepEqual(keywordIntentSignals("plumber near-me"), [{ intent: "transactional", words: ["near me"] }]);
+    assert.deepEqual(keywordIntentSignals("gmail sign-in"), [{ intent: "navigational", words: ["sign in"] }]);
+    assert.equal(classifyKeywordIntent("buy shoes?"), "transactional");
+  });
+
+  it("still matches whole words only", () => {
+    assert.deepEqual(keywordIntentSignals("bestseller list"), []);
+    assert.deepEqual(keywordIntentSignals("apple"), []);
+  });
+});
+
+describe("countKeyword / hasKeyword (#248)", () => {
+  it("matches the keyword as a whole word, not inside a longer one", () => {
+    assert.equal(countKeyword("category, categories and subcategory", "cat"), 0);
+    assert.equal(hasKeyword("concatenate", "cat"), false);
+    assert.equal(countKeyword("A cat. Two cats? The cat-flap", "cat"), 2);
+  });
+
+  it("matches a phrase across any whitespace and ignores case", () => {
+    assert.equal(countKeyword("SEO  Audit and seo\naudit", "seo audit"), 2);
+    assert.equal(hasKeyword("seo auditing", "seo audit"), false);
+  });
+
+  it("treats regex characters in the keyword literally and works outside ASCII", () => {
+    assert.equal(countKeyword("Learn c++ and C++20, not c", "c++"), 1);
+    assert.equal(countKeyword("node.js or nodexjs", "node.js"), 1);
+    assert.equal(countKeyword("Café menu; cafés", "café"), 1);
+    assert.equal(countKeyword("anything", "   "), 0);
   });
 });

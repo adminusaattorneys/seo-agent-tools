@@ -11,16 +11,21 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   assertSafeUrl,
+  decodeBodyBytes,
+  fetchSafe,
   collectHeadings,
   collectImages,
   collectLinks,
   extractMetaDescription,
+  findBrokenFragmentLinks,
   isPrivateIp,
   normalizeUrl,
+  runAnalyzer,
   runSeoCheck,
   SEO_TOOL_IDS,
+  SeoFetchError,
 } from "./seo-tools";
-import { LINKS_HTML, ORIGIN } from "./fixtures";
+import { GOOD_HTML, installFetchStub, LINKS_HTML, makeFetchResult, ORIGIN, type StubRoute } from "./fixtures";
 
 describe("normalizeUrl", () => {
   it("adds https:// when the scheme is missing", () => {
@@ -45,6 +50,14 @@ describe("normalizeUrl", () => {
 
   it("lowercases the scheme and host", () => {
     assert.equal(normalizeUrl("HTTPS://EXAMPLE.COM/Path"), "https://example.com/Path");
+  });
+
+  it("refuses a URL with a username or password (#218)", () => {
+    assert.equal(normalizeUrl("https://user:secret@example.com/"), null);
+    assert.equal(normalizeUrl("user:secret@example.com"), null);
+    assert.equal(normalizeUrl("https://user@example.com/"), null);
+    assert.equal(normalizeUrl("https://:secret@example.com/"), null);
+    assert.equal(normalizeUrl("https://example.com/@team/page"), "https://example.com/@team/page");
   });
 });
 
@@ -105,6 +118,16 @@ describe("isPrivateIp — IPv6 and unparseable input", () => {
     ["64:ff9b::10.0.0.1", true], // NAT64 embedded private
     ["64:ff9b::8.8.8.8", false], // NAT64 embedded public
     ["64:ff9b:1::1", true], // NAT64 local-use
+    ["2002:7f00:0001::", true], // 6to4 embedding 127.0.0.1 (#220)
+    ["2002:0a00:0001::1", true], // 6to4 embedding 10.0.0.1
+    ["2002:0808:0808::1", true], // 6to4 is special-use even for a public embedded IPv4
+    ["2001::1", true], // Teredo 2001::/32
+    ["2001:0000:4136:e378:8000:63bf:3fff:fdd2", true], // Teredo, fully expanded
+    ["fec0::1", true], // site-local fec0::/10 (deprecated)
+    ["feff::1", true], // top of fec0::/10
+    ["100::1", true], // discard-only 100::/64
+    ["0100::dead:beef", true], // discard-only, explicit leading zero
+    ["2001:2::1", true], // benchmarking 2001:2::/48
     ["2001:4860:4860::8888", false], // Google public DNS
     ["2606:4700:4700::1111", false], // Cloudflare public DNS
     ["not-an-ip", true], // unparseable input is treated as unsafe
@@ -133,6 +156,8 @@ describe("assertSafeUrl — SSRF guard", () => {
     assert.match((await assertSafeUrl(new URL("http://[::127.0.0.1]/"))) ?? "", /Private, loopback/);
     assert.match((await assertSafeUrl(new URL("http://[64:ff9b::7f00:1]/"))) ?? "", /Private, loopback/);
     assert.match((await assertSafeUrl(new URL("http://[fe80::1]/"))) ?? "", /Private, loopback/);
+    assert.match((await assertSafeUrl(new URL("http://[2002:7f00:1::]/"))) ?? "", /Private, loopback/);
+    assert.match((await assertSafeUrl(new URL("http://[fec0::1]/"))) ?? "", /Private, loopback/);
   });
 
   it("rejects non-http(s) schemes", async () => {
@@ -170,6 +195,21 @@ describe("collectLinks", () => {
     assert.equal(external[0].anchor, "Example A");
   });
 
+  it("names image, aria-labelled and titled links instead of '(no anchor text)' (#244)", () => {
+    const html = `<a href="/pricing"><img src="p.png" alt="Pricing plans"></a>
+      <a href="/about" aria-label="About us"><svg viewBox="0 0 1 1"><path d="M0 0"/></svg></a>
+      <a href="/help" title="Help centre"><i class="icon-help"></i></a>
+      <a href="/team" aria-label="Team page"><img src="t.png" alt="Our team"></a>
+      <a href="/docs" aria-label="Docs link">Documentation</a>
+      <a href="/both"><img src="a.png" alt="First"><img src="b.png" alt=""><img src="c.png" alt="Second"></a>
+      <a href="/empty"><img src="e.png" alt=""></a>
+      <a href="/blank" aria-label="  "></a>`;
+    assert.deepEqual(
+      collectLinks(html, `${ORIGIN}/`).map((l) => l.anchor),
+      ["Pricing plans", "About us", "Help centre", "Our team", "Documentation", "First Second", "(no anchor text)", "(no anchor text)"],
+    );
+  });
+
   it("skips fragments, mailto/tel/javascript and malformed hrefs", () => {
     const html = `<a href="#top">Top</a>
       <a href="mailto:a@example.com">Mail</a>
@@ -184,11 +224,12 @@ describe("collectLinks", () => {
     );
   });
 
-  it("marks image-only links as having no anchor text", () => {
-    const html = `<a href="https://example.org/"><img src="/x.png" alt="X"></a>`;
+  it("uses an image-only link's alt as its anchor text, and marks it empty without one (#244)", () => {
+    const html = `<a href="https://example.org/"><img src="/x.png" alt="X"></a><a href="https://example.org/y"><img src="/y.png"></a>`;
     const links = collectLinks(html, `${ORIGIN}/`);
-    assert.equal(links.length, 1);
-    assert.equal(links[0].anchor, "(no anchor text)");
+    assert.equal(links.length, 2);
+    assert.equal(links[0].anchor, "X");
+    assert.equal(links[1].anchor, "(no anchor text)");
   });
 
   it("keeps a link when a quoted attribute value contains >", () => {
@@ -217,6 +258,30 @@ describe("collectLinks", () => {
       links.map((l) => l.href),
       [`${ORIGIN}/dir/sibling`, `${ORIGIN}/up`],
     );
+  });
+
+  it("reports dead in-page anchors whose id/name target is missing (#246)", () => {
+    const html = `<a href="#pricing">Pricing</a><a href="#faq">FAQ</a><a href="#pricing">Again</a>
+      <section id="features"></section><a href="#features">Features</a>`;
+    assert.deepEqual(findBrokenFragmentLinks(html, `${ORIGIN}/`), ["#pricing", "#faq"]);
+  });
+
+  it("accepts id and legacy name targets, bare # and #top (#246)", () => {
+    const html = `<a href="#">Top</a><a href="#top">Back to top</a><a href="#team">Team</a>
+      <a href="#legacy">Legacy</a><h2 id="team">Team</h2><a name="legacy">Old anchor</a>`;
+    assert.deepEqual(findBrokenFragmentLinks(html, `${ORIGIN}/`), []);
+  });
+
+  it("does not count a commented-out or templated id as a target (#246)", () => {
+    const html = `<a href="#pricing">Pricing</a><a href="#faq">FAQ</a>
+      <!-- <section id="pricing"></section> --><template><section id="faq"></section></template>`;
+    assert.deepEqual(findBrokenFragmentLinks(html, `${ORIGIN}/`), ["#pricing", "#faq"]);
+  });
+
+  it("decodes percent-escaped fragments and checks same-page URLs only (#246)", () => {
+    const html = `<a href="#my%20section">Mine</a><a href="/other#missing">Other page</a>
+      <a href="${ORIGIN}/guide#alsomissing">Same page, dead</a><section id="my section"></section>`;
+    assert.deepEqual(findBrokenFragmentLinks(html, `${ORIGIN}/guide`), ["#alsomissing"]);
   });
 
   it("does not read data-href/data-rel as href/rel", () => {
@@ -300,6 +365,37 @@ describe("collectImages — srcset and <picture>", () => {
     assert.equal(image.alt, "Lazy");
   });
 
+  it("entity-decodes attribute values like a browser (src, href, meta content)", () => {
+    const [image] = collectImages(
+      `<img src="/i.jpg?w=100&amp;h=50" alt="Fish &amp; Chips">`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(image.src, `${ORIGIN}/i.jpg?w=100&h=50`);
+    assert.equal(image.alt, "Fish & Chips");
+
+    const [link] = collectLinks(
+      `<a href="/search?a=1&amp;b=2">Search</a>`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(link.href, `${ORIGIN}/search?a=1&b=2`);
+
+    assert.equal(
+      extractMetaDescription(
+        `<meta name="description" content="Tom &amp; Jerry &quot;cartoon&quot; &#8212; classics">`,
+      ),
+      `Tom & Jerry "cartoon" — classics`,
+    );
+  });
+
+  it("decodes entities in a single pass, never double-decoding", () => {
+    const [image] = collectImages(
+      `<img src="/a.jpg?x=&amp;lt;" alt="a &amp;lt; b">`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(image.src, `${ORIGIN}/a.jpg?x=&lt;`);
+    assert.equal(image.alt, "a &lt; b");
+  });
+
   it("keeps plain <img src> behaviour unchanged and in order", () => {
     const html = `<img src="/a.jpg" alt="A"><picture>
       <source srcset="/b.avif"><img src="/b.jpg" alt="B"></picture>
@@ -340,6 +436,42 @@ describe("quoted > inside attribute values", () => {
     assert.deepEqual(collectHeadings(`<h1 title="a > b">Hello</h1>`), [
       { level: 1, text: "Hello" },
     ]);
+  });
+});
+
+describe("custom elements are not real tags (#221)", () => {
+  it("does not read a meta description from <meta-x>", () => {
+    assert.equal(
+      extractMetaDescription(`<meta-x name="description" content="hi">`),
+      null,
+    );
+    assert.equal(
+      extractMetaDescription(`<meta name="description" content="hi">`),
+      "hi",
+    );
+  });
+
+  it("does not collect <img-foo> as an image or <source-x> as a picture source", () => {
+    assert.deepEqual(collectImages(`<img-foo src="/x.jpg" alt="x">`, `${ORIGIN}/`), []);
+    const [image] = collectImages(
+      `<picture><source-x type="image/webp" srcset="/x.webp"><img src="/x.jpg" alt="x"></picture>`,
+      `${ORIGIN}/`,
+    );
+    assert.equal(image.format, "jpg");
+  });
+
+  it("does not collect <h1-x> as a heading", () => {
+    assert.deepEqual(collectHeadings(`<h1-x>Custom</h1-x><h1>Real</h1>`), [
+      { level: 1, text: "Real" },
+    ]);
+  });
+
+  it("does not collect <a-x> as a link", () => {
+    const links = collectLinks(
+      `<a-x href="/custom">Custom</a-x><a href="/real">Real</a>`,
+      `${ORIGIN}/`,
+    );
+    assert.deepEqual(links.map((l) => l.href), [`${ORIGIN}/real`]);
   });
 });
 
@@ -387,6 +519,37 @@ describe("runSeoCheck — input validation (no fetch)", () => {
     const result = await runSeoCheck("competitor", { url: `${ORIGIN}/`, url2: "not a url" });
     assert.match(result.error ?? "", /competitor URL doesn't look valid/);
   });
+
+  it("rejects credentials in the URL with a clear error and never echoes the password (#218)", async (t) => {
+    let fetched = 0;
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetched++;
+      return new Response("<html></html>");
+    }) as typeof fetch;
+    t.after(() => {
+      globalThis.fetch = original;
+    });
+    for (const [tool, input] of [
+      ["technical", { url: "https://user:secret@example.com/" }],
+      ["metatags", { url: "user:secret@example.com/page" }],
+      ["brief", { keyword: "seo audit", url: "https://user:secret@example.com/" }],
+    ] as const) {
+      const result = await runSeoCheck(tool, input);
+      assert.match(result.error ?? "", /Remove the username and password/, tool);
+      assert.doesNotMatch(JSON.stringify(result), /secret|user:/, tool);
+    }
+    const technical = await runSeoCheck("technical", { url: "https://user:secret@example.com/path" });
+    assert.equal(technical.url, "https://example.com/path");
+    assert.equal(fetched, 0);
+  });
+
+  it("rejects credentials in the competitor URL without echoing them (#218)", async () => {
+    const page = makeFetchResult("<html><head><title>T</title></head><body></body></html>");
+    const result = await runAnalyzer("competitor", page, { url: `${ORIGIN}/`, url2: "https://user:secret@example.org/" });
+    assert.match(result.error ?? "", /^Competitor URL: Remove the username and password/);
+    assert.doesNotMatch(JSON.stringify(result), /secret/);
+  });
 });
 
 describe("non-rendered markup in images and links", () => {
@@ -410,5 +573,146 @@ describe("non-rendered markup in images and links", () => {
       collectLinks(html, base).map((l) => l.href),
       ["https://example.com/real"],
     );
+  });
+});
+
+describe("fetchSafe redirect limit (#219)", () => {
+  /** /hop-0 -> /hop-1 -> ... -> /hop-<hops> (200): `hops` redirects in all. */
+  function redirectChain(hops: number): Record<string, StubRoute> {
+    const routes: Record<string, StubRoute> = {};
+    for (let i = 0; i < hops; i++) {
+      routes[`${ORIGIN}/hop-${i}`] = { status: 302, body: "", headers: { location: `/hop-${i + 1}` } };
+    }
+    routes[`${ORIGIN}/hop-${hops}`] = { status: 200, body: GOOD_HTML };
+    return routes;
+  }
+
+  it("follows a chain of exactly 5 redirects to the page", async (t) => {
+    const restore = installFetchStub(redirectChain(5));
+    t.after(restore);
+    const page = await fetchSafe(`${ORIGIN}/hop-0`);
+    assert.equal(page.status, 200);
+    assert.equal(page.redirects, 5);
+    assert.equal(page.finalUrl, `${ORIGIN}/hop-5`);
+    assert.match(page.body, /SEO Audit Checklist/);
+  });
+
+  it("throws SeoFetchError on the 6th redirect instead of returning the 3xx stub", async (t) => {
+    const restore = installFetchStub(redirectChain(6));
+    t.after(restore);
+    await assert.rejects(fetchSafe(`${ORIGIN}/hop-0`), (err: unknown) => {
+      assert.ok(err instanceof SeoFetchError);
+      assert.match(err.message, /Too many redirects/);
+      return true;
+    });
+  });
+
+  it("surfaces the chain as a runSeoCheck error, not a scored stub page", async (t) => {
+    const restore = installFetchStub(redirectChain(6));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/hop-0` });
+    assert.match(result.error ?? "", /Too many redirects/);
+    assert.equal(result.score, 0);
+    assert.equal(result.checks.length, 0);
+  });
+
+  it("leaves a direct 200 page unaffected", async (t) => {
+    const restore = installFetchStub({ [`${ORIGIN}/`]: { status: 200, body: GOOD_HTML } });
+    t.after(restore);
+    const page = await fetchSafe(`${ORIGIN}/`);
+    assert.equal(page.status, 200);
+    assert.equal(page.redirects, 0);
+    assert.match(page.body, /SEO Audit Checklist/);
+  });
+});
+
+describe("decodeBodyBytes — declared charsets (#216)", () => {
+  // "Café — déjà vu" in windows-1252 bytes (é = e9, — = 97, à = e0).
+  const cafe1252 = Uint8Array.from([
+    0x43, 0x61, 0x66, 0xe9, 0x20, 0x97, 0x20, 0x64, 0xe9, 0x6a, 0xe0, 0x20, 0x76, 0x75,
+  ]);
+  const ascii = (text: string) => Uint8Array.from([...text].map((c) => c.charCodeAt(0)));
+  const concat = (...parts: Uint8Array[]) =>
+    Uint8Array.from(parts.flatMap((part) => [...part]));
+
+  it("decodes with the Content-Type charset instead of assuming UTF-8", () => {
+    assert.equal(
+      decodeBodyBytes(cafe1252, "text/html; charset=windows-1252"),
+      "Café — déjà vu",
+    );
+    assert.equal(
+      decodeBodyBytes(cafe1252, 'text/html; charset="windows-1252"'),
+      "Café — déjà vu",
+    );
+    // iso-8859-1 is windows-1252 in browsers: 93/94 are smart quotes.
+    assert.equal(
+      decodeBodyBytes(Uint8Array.from([0x93, ...ascii("quoted"), 0x94]), "text/html; charset=iso-8859-1"),
+      "“quoted”",
+    );
+  });
+
+  it("decodes Shift_JIS declared in the header", () => {
+    // こんにちは in Shift_JIS.
+    const bytes = Uint8Array.from([0x82, 0xb1, 0x82, 0xf1, 0x82, 0xc9, 0x82, 0xbf, 0x82, 0xcd]);
+    assert.equal(decodeBodyBytes(bytes, "text/html; charset=Shift_JIS"), "こんにちは");
+  });
+
+  it("falls back to <meta charset> and http-equiv when the header has none", () => {
+    assert.equal(
+      decodeBodyBytes(concat(ascii('<meta charset="windows-1252">'), cafe1252), "text/html"),
+      '<meta charset="windows-1252">Café — déjà vu',
+    );
+    assert.equal(
+      decodeBodyBytes(
+        concat(ascii('<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">'), cafe1252),
+        null,
+      ),
+      '<meta http-equiv="Content-Type" content="text/html; charset=windows-1252">Café — déjà vu',
+    );
+  });
+
+  it("lets the header win over <meta>, and skips unknown labels", () => {
+    const html = concat(ascii('<meta charset="utf-8">'), cafe1252);
+    assert.match(decodeBodyBytes(html, "text/html; charset=windows-1252"), /Café — déjà vu$/);
+    // A bogus header charset does not block a valid <meta charset>.
+    const meta1252 = concat(ascii('<meta charset="windows-1252">'), cafe1252);
+    assert.match(decodeBodyBytes(meta1252, "text/html; charset=bogus-charset"), /Café — déjà vu$/);
+    assert.equal(decodeBodyBytes(ascii("plain"), "text/html; charset=bogus-charset"), "plain");
+  });
+
+  it("ignores a commented-out <meta charset> and reads a later real one", () => {
+    const html = concat(
+      ascii('<!-- <meta charset="utf-8"> --><meta charset="windows-1252">'),
+      cafe1252,
+    );
+    assert.match(decodeBodyBytes(html, "text/html"), /Café — déjà vu$/);
+  });
+
+  it("honours a byte-order mark over the declared charset", () => {
+    // "Hi" in UTF-16LE with BOM, mislabelled as UTF-8.
+    const bytes = Uint8Array.from([0xff, 0xfe, 0x48, 0x00, 0x69, 0x00]);
+    assert.equal(decodeBodyBytes(bytes, "text/html; charset=utf-8"), "Hi");
+  });
+
+  it("reads an XML declaration encoding (sitemaps)", () => {
+    const xml = concat(ascii('<?xml version="1.0" encoding="windows-1252"?><loc>'), cafe1252);
+    assert.match(decodeBodyBytes(xml, "application/xml"), /Café — déjà vu$/);
+  });
+
+  it("fetchSafe returns the page decoded with its declared charset", async (t) => {
+    const body = concat(ascii("<html><head><title>"), cafe1252, ascii("</title></head></html>"));
+    t.after(installFetchStub({
+      [`${ORIGIN}/`]: { status: 200, body, headers: { "content-type": "text/html; charset=windows-1252" } },
+      [`${ORIGIN}/meta`]: {
+        status: 200,
+        body: concat(ascii('<meta charset="windows-1252"><title>'), cafe1252, ascii("</title>")),
+        headers: { "content-type": "text/html" },
+      },
+    }));
+    const fromHeader = await fetchSafe(`${ORIGIN}/`);
+    assert.match(fromHeader.body, /<title>Café — déjà vu<\/title>/);
+    assert.doesNotMatch(fromHeader.body, /�/);
+    const fromMeta = await fetchSafe(`${ORIGIN}/meta`);
+    assert.match(fromMeta.body, /<title>Café — déjà vu<\/title>/);
   });
 });

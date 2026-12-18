@@ -95,6 +95,8 @@ const UA =
   "Mozilla/5.0 (compatible; FrinjoSeoChecker/1.0; +https://frinjo.me/seo)";
 const TIMEOUT_MS = 10_000;
 const MAX_BODY = 2 * 1024 * 1024;
+/** Redirect hops fetchSafe follows before giving up (#219). */
+const MAX_REDIRECTS = 5;
 
 /* ---------------- SSRF protection ---------------- */
 
@@ -419,10 +421,20 @@ export async function fetchSafe(input: string, maxBody = MAX_BODY, opts: FetchSa
     }
     if ([301, 302, 303, 307, 308].includes(res.status)) {
       const loc = res.headers.get("location");
-      if (loc && redirects < 5) {
+      if (loc && redirects < MAX_REDIRECTS) {
         current = new URL(loc, current).toString();
         redirects++;
         continue;
+      }
+      if (loc) {
+        // Still redirecting after MAX_REDIRECTS hops: report the chain
+        // instead of returning this 3xx stub as if it were the page (#219).
+        // runSeoCheck surfaces SeoFetchError as the result error, and
+        // fetchSafeOrNull callers (robots/sitemap/etc.) get null.
+        await res.body?.cancel().catch(() => undefined);
+        throw new SeoFetchError(
+          `Too many redirects: ${input} redirected more than ${MAX_REDIRECTS} times without reaching a page — shorten the redirect chain and try again.`,
+        );
       }
     }
     if (opts.measureOnly) {

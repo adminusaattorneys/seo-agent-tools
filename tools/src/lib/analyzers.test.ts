@@ -1713,6 +1713,35 @@ describe("security-headers analyzer", () => {
     assert.equal(checkStatus(result, "Clickjacking protection"), "pass");
   });
 
+  it("warns on X-Content-Type-Options / X-Frame-Options values browsers ignore", async () => {
+    // Substring tests passed "not-nosniff" and "DENYALL"; browsers honour
+    // only the exact values nosniff and DENY / SAMEORIGIN (ALLOW-FROM is
+    // obsolete), so anything else leaves sniffing/framing on.
+    for (const headers of [
+      { "x-content-type-options": "not-nosniff", "x-frame-options": "DENYALL" },
+      { "x-content-type-options": "nosniff-please", "x-frame-options": "ALLOW-FROM https://example.com" },
+    ]) {
+      const result = await runAnalyzer("security-headers", makeFetchResult(GOOD_HTML, { headers }));
+      assert.equal(checkStatus(result, "X-Content-Type-Options: nosniff"), "warn");
+      assert.equal(checkStatus(result, "Clickjacking protection"), "warn");
+      const detail = (label: string) => result.checks.find((c) => c.label === label)?.detail ?? "";
+      assert.match(detail("X-Content-Type-Options: nosniff"), /is not "nosniff"/);
+      assert.match(detail("Clickjacking protection"), /is not DENY or SAMEORIGIN/);
+      for (const name of ["x-content-type-options", "x-frame-options"]) {
+        assert.equal(result.items?.find((i) => i.label === name)?.status, "warn");
+      }
+    }
+    // The exact values still pass, in any case.
+    const ok = await runAnalyzer(
+      "security-headers",
+      makeFetchResult(GOOD_HTML, {
+        headers: { "x-content-type-options": "NoSniff", "x-frame-options": "sameorigin" },
+      }),
+    );
+    assert.equal(checkStatus(ok, "X-Content-Type-Options: nosniff"), "pass");
+    assert.equal(checkStatus(ok, "Clickjacking protection"), "pass");
+  });
+
   it("fails value-blind headers: HSTS max-age=0, unsafe-url referrer, wildcard camera/mic (#253)", async () => {
     const result = await runAnalyzer(
       "security-headers",

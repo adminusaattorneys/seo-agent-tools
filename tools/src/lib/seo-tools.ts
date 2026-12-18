@@ -3980,6 +3980,41 @@ export function gradePermissionsPolicy(permissions: string | null): SecurityHead
   return { status: "pass", detail: "Browser features are explicitly scoped." };
 }
 
+/**
+ * Grade an X-Content-Type-Options value beyond presence: `nosniff` is the
+ * only value browsers honour, yet a substring test passed `not-nosniff`
+ * and `nosniff-please`, which browsers ignore. Returns null when there
+ * is no header; the presence check covers that.
+ */
+export function gradeContentTypeOptions(value: string | null): SecurityHeaderGrade | null {
+  if (!value) return null;
+  if (value.trim().toLowerCase() === "nosniff") {
+    return { status: "pass", detail: "MIME sniffing disabled." };
+  }
+  return {
+    status: "warn",
+    detail: `X-Content-Type-Options: "${value.slice(0, 60)}" is not "nosniff" — browsers ignore any other value, so MIME sniffing is still on.`,
+  };
+}
+
+/**
+ * Grade an X-Frame-Options value beyond presence: DENY and SAMEORIGIN are
+ * the only values browsers honour (ALLOW-FROM is obsolete and unsupported),
+ * yet a substring test passed `DENYALL`. Returns null when there is no
+ * header; the clickjacking check also accepts CSP frame-ancestors.
+ */
+export function gradeFrameOptions(value: string | null): SecurityHeaderGrade | null {
+  if (!value) return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "deny" || normalized === "sameorigin") {
+    return { status: "pass", detail: "Framing is restricted via X-Frame-Options or CSP frame-ancestors." };
+  }
+  return {
+    status: "warn",
+    detail: `X-Frame-Options: "${value.slice(0, 60)}" is not DENY or SAMEORIGIN — browsers ignore it, so the page can be framed by any site.`,
+  };
+}
+
 async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<SeoToolResult> {
   const found = new Map(collectSecurityHeaders(page.headers).map((h) => [h.name, h.value]));
   const checks: WCheck[] = [];
@@ -4009,23 +4044,25 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
   for (const grade of gradeContentSecurityPolicy(csp ?? null, isHttps)) {
     checks.push(mk(grade.label, grade.status, grade.detail, grade.weight));
   }
-  const xcto = (found.get("x-content-type-options") ?? "").toLowerCase();
+  const xctoGrade = gradeContentTypeOptions(found.get("x-content-type-options") ?? null);
   checks.push(
     mk(
       "X-Content-Type-Options: nosniff",
-      xcto.includes("nosniff") ? "pass" : "warn",
-      xcto.includes("nosniff") ? "MIME sniffing disabled." : "Missing nosniff — browsers may execute uploads as script.",
+      xctoGrade ? xctoGrade.status : "warn",
+      xctoGrade ? xctoGrade.detail : "Missing nosniff — browsers may execute uploads as script.",
     ),
   );
-  const xfo = (found.get("x-frame-options") ?? "").toLowerCase();
+  const xfoGrade = gradeFrameOptions(found.get("x-frame-options") ?? null);
   const frameAncestors = csp?.toLowerCase().includes("frame-ancestors") ?? false;
   checks.push(
     mk(
       "Clickjacking protection",
-      xfo.includes("deny") || xfo.includes("sameorigin") || frameAncestors ? "pass" : "warn",
-      xfo || frameAncestors
+      xfoGrade?.status === "pass" || frameAncestors ? "pass" : "warn",
+      xfoGrade?.status === "pass" || frameAncestors
         ? "Framing is restricted via X-Frame-Options or CSP frame-ancestors."
-        : "Neither X-Frame-Options nor CSP frame-ancestors — the page can be framed by any site.",
+        : xfoGrade
+          ? xfoGrade.detail
+          : "Neither X-Frame-Options nor CSP frame-ancestors — the page can be framed by any site.",
     ),
   );
   const referrer = found.get("referrer-policy");
@@ -4048,6 +4085,8 @@ async function analyzeSecurityHeaders(url: string, page: FetchResult): Promise<S
   );
   const gradeByName = new Map<string, SecurityHeaderGrade | null>([
     ["strict-transport-security", hstsGrade],
+    ["x-content-type-options", xctoGrade],
+    ["x-frame-options", xfoGrade],
     ["referrer-policy", referrerGrade],
     ["permissions-policy", permissionsGrade],
   ]);

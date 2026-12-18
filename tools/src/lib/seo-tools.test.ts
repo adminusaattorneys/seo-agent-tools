@@ -23,8 +23,9 @@ import {
   runAnalyzer,
   runSeoCheck,
   SEO_TOOL_IDS,
+  SeoFetchError,
 } from "./seo-tools";
-import { installFetchStub, LINKS_HTML, makeFetchResult, ORIGIN } from "./fixtures";
+import { GOOD_HTML, installFetchStub, LINKS_HTML, makeFetchResult, ORIGIN, type StubRoute } from "./fixtures";
 
 describe("normalizeUrl", () => {
   it("adds https:// when the scheme is missing", () => {
@@ -541,6 +542,56 @@ describe("non-rendered markup in images and links", () => {
       collectLinks(html, base).map((l) => l.href),
       ["https://example.com/real"],
     );
+  });
+});
+
+describe("fetchSafe redirect limit (#219)", () => {
+  /** /hop-0 -> /hop-1 -> ... -> /hop-<hops> (200): `hops` redirects in all. */
+  function redirectChain(hops: number): Record<string, StubRoute> {
+    const routes: Record<string, StubRoute> = {};
+    for (let i = 0; i < hops; i++) {
+      routes[`${ORIGIN}/hop-${i}`] = { status: 302, body: "", headers: { location: `/hop-${i + 1}` } };
+    }
+    routes[`${ORIGIN}/hop-${hops}`] = { status: 200, body: GOOD_HTML };
+    return routes;
+  }
+
+  it("follows a chain of exactly 5 redirects to the page", async (t) => {
+    const restore = installFetchStub(redirectChain(5));
+    t.after(restore);
+    const page = await fetchSafe(`${ORIGIN}/hop-0`);
+    assert.equal(page.status, 200);
+    assert.equal(page.redirects, 5);
+    assert.equal(page.finalUrl, `${ORIGIN}/hop-5`);
+    assert.match(page.body, /SEO Audit Checklist/);
+  });
+
+  it("throws SeoFetchError on the 6th redirect instead of returning the 3xx stub", async (t) => {
+    const restore = installFetchStub(redirectChain(6));
+    t.after(restore);
+    await assert.rejects(fetchSafe(`${ORIGIN}/hop-0`), (err: unknown) => {
+      assert.ok(err instanceof SeoFetchError);
+      assert.match(err.message, /Too many redirects/);
+      return true;
+    });
+  });
+
+  it("surfaces the chain as a runSeoCheck error, not a scored stub page", async (t) => {
+    const restore = installFetchStub(redirectChain(6));
+    t.after(restore);
+    const result = await runSeoCheck("technical", { url: `${ORIGIN}/hop-0` });
+    assert.match(result.error ?? "", /Too many redirects/);
+    assert.equal(result.score, 0);
+    assert.equal(result.checks.length, 0);
+  });
+
+  it("leaves a direct 200 page unaffected", async (t) => {
+    const restore = installFetchStub({ [`${ORIGIN}/`]: { status: 200, body: GOOD_HTML } });
+    t.after(restore);
+    const page = await fetchSafe(`${ORIGIN}/`);
+    assert.equal(page.status, 200);
+    assert.equal(page.redirects, 0);
+    assert.match(page.body, /SEO Audit Checklist/);
   });
 });
 
